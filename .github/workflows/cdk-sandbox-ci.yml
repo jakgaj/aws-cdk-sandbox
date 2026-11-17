@@ -1,0 +1,87 @@
+name: CDK Sandbox CI
+description: Continuous Integration workflow using the AWS Emulator for testing AWS CDK applications
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'AWS region to use for the emulator'
+        required: true
+        default: 'eu-north-1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AM_PORT: 9297
+  AM_TELEMETRY: off
+  AM_AUTH: on
+  AM_TIMEOUT: 600
+
+jobs:
+  emulator-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AWS_ENDPOINT_URL: 'https://127.0.0.1:$AM_PORT'
+      AWS_SHARED_CREDENTIALS_FILE: '~/.aws/emulator/$AM_PORT/emulator_credentials'
+      AWS_CONFIG_FILE: '~/.aws/emulator/$AM_PORT/config'
+      AWS_CA_BUNDLE: '~/.aws/emulator/$AM_PORT/ca.pem'
+      AWS_EC2_METADATA_DISABLED: true
+      AWS_DISABLE_HOST_PREFIX_INJECTION: true
+      AWS_REGION: ${{ github.event.inputs.region }}
+      AWS_DEFAULT_REGION: ${{ github.event.inputs.region }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build and unit test
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install AWS Emulator (latest LTS)
+        run: |
+          arch=$(dpkg --print-architecture)
+          curl -fsSLo aws-emulator.deb "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_${arch}.deb"
+          sudo apt-get install -y ./aws-emulator.deb
+          aws-emulator -v
+
+      - name: Start AWS Emulator
+        run: |
+          mkdir -p ~/.aws/emulator
+          nohup aws-emulator --telemetry ${{ env.AM_TELEMETRY }} --auth ${{ env.AM_AUTH }} --idle-timeout ${{ env.AM_TIMEOUT }} --port ${{ env.AM_PORT }}
+          curl --cacert ~/.aws/emulator/${{ env.AM_PORT }}/ca.pem https://127.0.0.1:${{ env.AM_PORT }}/__admin/health
+
+      - name: CDK synth
+        run: npx cdk synth --quiet
+
+      - name: CDK bootstrap (emulator)
+        run: npx cdk bootstrap aws://000000000000/${{ github.event.inputs.region }}
+
+      - name: CDK deploy (emulator)
+        run: npx cdk deploy --require-approval never --ci --outputs-file cdk-outputs.json
+
+      - name: CDK tests (emulator)
+        run: npm run test
+
+      - name: CDK destroy (emulator)
+        run: npx cdk destroy --force --ci
+        
+      - name: Stop AWS Emulator
+        if: always()
+        run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
+          rm -rf ~/.aws/emulator
